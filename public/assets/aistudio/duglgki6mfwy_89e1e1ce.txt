@@ -1,0 +1,879 @@
+CONTEXT BUNDLE: Off Grid Mobile (React Native 0.83, TypeScript, MIT). Repo: binamar/OGAM.
+This is a TARGETED excerpt (not the whole repo) around the tool-extension seam. Excerpts are marked with line ranges.
+Existing tools: web_search, read_url (single page, 4000 chars). New work must live in NEW files; 'node-html-parser' is already a dependency.
+
+===== FILE: src/services/tools/types.ts =====
+export interface ToolDefinition {
+  id: string;
+  name: string;
+  displayName: string;
+  /** Written for the model: when and how to call the tool. Never shown to people. */
+  description: string;
+  /** Written for people: what the tool does for you, in one short line. Shown in Tools. */
+  summary?: string;
+  icon: string;
+  parameters: Record<string, ToolParameter>;
+  requiresNetwork?: boolean;
+}
+
+interface ToolParameter {
+  type: string;
+  description: string;
+  required?: boolean;
+  enum?: string[];
+}
+
+export interface ToolCall {
+  id?: string;
+  name: string;
+  arguments: Record<string, any>;
+  /** Why the model's arguments could not be read (broken JSON). The loop asks for a repair. */
+  argumentsError?: string;
+  context?: {
+    /** Portable chat identity. Remote action tools bind approval and progress to this chat. */
+    conversationId?: string;
+    projectId?: string;
+  };
+}
+
+/** How a tool call resolved. The loop sets this for EVERY call so the model and UI
+ *  get an unambiguous signal — a failure or empty result is never mistaken for a
+ *  successful one. */
+type ToolResultStatus = 'ok' | 'empty' | 'error';
+
+/** Coarse failure cause, so the model/UI can tell "retry might help" (timeout/network)
+ *  from "the call was wrong" (validation/not-found) from an internal bug. */
+export type ToolErrorCategory = 'timeout' | 'network' | 'validation' | 'not-found' | 'internal';
+
+export interface ToolResult {
+  toolCallId?: string;
+  name: string;
+  content: string;
+  error?: string;
+  /** Set when status==='error'. */
+  errorCategory?: ToolErrorCategory;
+  /** Derived/normalized by the loop (normalizeToolResult): ok | empty | error. */
+  status?: ToolResultStatus;
+  durationMs: number;
+}
+
+
+===== FILE: src/services/tools/extensions.ts =====
+import type { ToolCall, ToolResult, ToolDefinition } from './types';
+
+export interface ToolExtension {
+  id: string;
+  getSystemPromptHint(): string;
+  getOpenAISchemas?(): any[];
+  // Tools that should surface in the main ToolPickerSheet (toggled via the core
+  // enabledTools setting), as opposed to MCP which has its own picker.
+  getToolDefinitions?(): ToolDefinition[];
+  parseToolCalls(text: string): ToolCall[];
+  stripFromVisibleText(text: string): string;
+  canHandle(toolName: string): boolean;
+  execute(call: ToolCall): Promise<ToolResult>;
+  enabledToolCount(): number;
+  /** Assistant setup is distinct from whether its two task tools are currently enabled. */
+  getAssistantAvailability?(): 'needs-sync' | 'unavailable' | 'ready';
+  enableAssistantTools?(): boolean;
+  /**
+   * Notify when the answer to `enabledToolCount` may have changed.
+   *
+   * The count is read imperatively at render time, so a surface showing it never re-renders on its
+   * own when the extension's backing store moves - deactivating an MCP server left the chat's
+   * "Pro Tools" badge at the old count until the screen was remounted. Optional: an extension whose
+   * count is constant (email/calendar returns 0) has nothing to report.
+   */
+  subscribe?(listener: () => void): () => void;
+}
+
+const extensions: ToolExtension[] = [];
+const listeners = new Set<() => void>();
+
+export function registerToolExtension(ext: ToolExtension): () => void {
+  if (extensions.some(e => e.id === ext.id)) return () => undefined;
+  extensions.push(ext);
+  // The registry is an external store to anyone rendering from it, and an extension can register
+  // AFTER a consumer mounted (Pro activates at runtime). Without this, useExtensionToolCount only
+  // picked a late extension up by accident - useIsProActive's re-render plus an inline subscribe
+  // happened to re-wire it. Mirrors screenRegistry, which exists for exactly this case.
+  listeners.forEach(l => l());
+  return () => {
+    const index = extensions.indexOf(ext);
+    if (index < 0) return;
+    extensions.splice(index, 1);
+    listeners.forEach(l => l());
+  };
+}
+
+/** Registry-change subscription: fires when an extension registers (or tests clear the set). */
+export function subscribeToolExtensions(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function getToolExtensions(): ToolExtension[] {
+  return extensions;
+}
+
+export function _clearExtensionsForTesting(): void {
+  extensions.length = 0;
+  listeners.forEach(l => l());
+}
+
+
+===== FILE: src/services/tools/registry.ts =====
+import { ToolDefinition } from './types';
+import { videoSeam } from '../../bootstrap/videoSeam';
+
+export const AVAILABLE_TOOLS: ToolDefinition[] = [
+  {
+    id: 'generate_video',
+    name: 'generate_video',
+    displayName: 'Make a video',
+    icon: 'video',
+    summary: 'Turns a description into a short video clip.',
+    description:
+      'Request a short silent video from the selected video model. Generation starts after this text reply finishes. Describe the requested subject and motion.',
+    parameters: {
+      prompt: { type: 'string', description: 'Video prompt', required: true },
+      start_image: {
+        type: 'string',
+        description: 'Start from the last image or video frame in this chat',
+        enum: ['last_image'],
+      },
+    },
+  },
+  {
+    id: 'make_film',
+    name: 'make_film',
+    displayName: 'Make a film',
+    icon: 'film',
+    summary: 'Turns one sentence into a short narrated film. You see the shot list first.',
+    description:
+      'Turn one sentence into a short narrated film. The person sees a draft shot list first and chooses when it renders. Use when they ask for a story, a film, or anything longer than a few seconds.',
+    parameters: {
+      sentence: { type: 'string', description: 'The film in one sentence', required: true },
+    },
+  },
+  {
+    id: 'web_search',
+    name: 'web_search',
+    displayName: 'Web search',
+    summary: 'Looks things up on the web when the answer needs today\'s facts.',
+    description:
+      'Search the live web and return real-time result titles, snippets, and URLs. Use this for any question about current events, prices, weather, news, or anything that requires up-to-date information. When the snippet is insufficient, call read_url on the most relevant result URL to get the full page content.',
+    icon: 'globe',
+    requiresNetwork: true,
+    parameters: {
+      query: {
+        type: 'string',
+        description: 'Search query',
+        required: true,
+      },
+    },
+  },
+  {
+    id: 'calculator',
+    name: 'calculator',
+    displayName: 'Calculator',
+    summary: 'Works out sums exactly instead of guessing.',
+    description: 'Evaluate math expressions',
+    icon: 'hash',
+    parameters: {
+      expression: {
+        type: 'string',
+        description: 'Math expression',
+        required: true,
+      },
+    },
+  },
+  {
+    id: 'get_current_datetime',
+    name: 'get_current_datetime',
+    displayName: 'Date and time',
+    summary: 'Knows today\'s date and the time where you are.',
+    description: 'Get current date and time',
+    icon: 'clock',
+    parameters: {
+      timezone: {
+        type: 'string',
+        description: 'IANA timezone, e.g. America/New_York',
+      },
+    },
+  },
+  {
+    id: 'get_device_info',
+    name: 'get_device_info',
+    displayName: 'Device info',
+    summary: 'Tells you about this phone\'s hardware when you ask.',
+    description: 'Get device hardware info',
+    icon: 'smartphone',
+    parameters: {
+      info_type: {
+        type: 'string',
+        description: 'Info type',
+        enum: ['battery', 'storage', 'memory', 'all'],
+      },
+    },
+  },
+  {
+    id: 'search_knowledge_base',
+    name: 'search_knowledge_base',
+    displayName: 'Knowledge base',
+    summary: 'Answers from your project documents. Counts only in a chat that has some.',
+    description: 'Search uploaded project documents',
+    icon: 'book-open',
+    parameters: {
+      query: {
+        type: 'string',
+        description: 'Search query',
+        required: true,
+      },
+    },
+  },
+  {
+    id: 'read_url',
+    name: 'read_url',
+    displayName: 'Read a web page',
+    summary: 'Reads a web page you share and answers from it.',
+    description:
+      'Fetch the full live content of any URL. Use this after web_search to read the complete text of a result page, or directly when the user shares a link.',
+    icon: 'link',
+    requiresNetwork: true,
+    parameters: {
+      url: {
+        type: 'string',
+        description: 'Full URL to fetch',
+        required: true,
+      },
+    },
+  },
+];
+
+const VIDEO_TOOLS = new Set(['generate_video', 'make_film']);
+
+/** Tools this build can run now. Video is Pro: its tool is offered only while Pro video is on. */
+export function offeredTools(): ToolDefinition[] {
+  return AVAILABLE_TOOLS.filter(tool => !VIDEO_TOOLS.has(tool.id) || videoSeam.available());
+}
+
+export function getToolsAsOpenAISchema(enabledToolIds: readonly string[]) {
+  return offeredTools().filter(tool => enabledToolIds.includes(tool.id)).map(
+    tool => ({
+      type: 'function' as const,
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: {
+          type: 'object',
+          properties: Object.fromEntries(
+            Object.entries(tool.parameters).map(([key, param]) => [
+              key,
+              {
+                type: param.type,
+                description: param.description,
+                ...(param.enum ? { enum: param.enum } : {}),
+              },
+            ]),
+          ),
+          required: Object.entries(tool.parameters)
+            .filter(([_, param]) => param.required)
+            .map(([key]) => key),
+        },
+      },
+    }),
+  );
+}
+
+export function buildToolSystemPromptHint(enabledToolIds: string[]): string {
+  const enabledTools = offeredTools().filter(t => enabledToolIds.includes(t.id));
+  if (enabledTools.length === 0) return '';
+
+  const toolList = enabledTools.map(t => `- ${t.name}: ${t.description}`).join('\n');
+  return `\n\nTools available:\n${toolList}\nUse these tools proactively and precisely — call the right tool at the right moment rather than guessing or saying you cannot help.`;
+}
+
+
+===== FILE: src/services/tools/toolDisplayName.ts =====
+import { AVAILABLE_TOOLS } from './registry';
+import { getToolExtensions } from './extensions';
+
+/**
+ * A tool's name in words, for people: the registry's displayName, then an extension's, then the
+ * model-facing id made readable ("search_docs" reads "Search docs"). Hand test 66 found the
+ * chat's Details listing raw snake_case ids.
+ */
+export function toolDisplayName(id: string): string {
+  const known = AVAILABLE_TOOLS.find(tool => tool.id === id)
+    ?? getToolExtensions().flatMap(ext => ext.getToolDefinitions?.() ?? []).find(tool => tool.id === id);
+  if (known?.displayName) return known.displayName;
+  const words = id.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim().toLowerCase();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
+}
+
+
+===== FILE: src/services/tools/handlers.ts (lines 1-60: imports, makeResult, requireString) =====
+import { videoSeam } from '../../bootstrap/videoSeam';
+import { Platform } from 'react-native';
+import DeviceInfo from 'react-native-device-info';
+import { describeTurnStatus } from '@offgrid/rag/documents';
+import { ToolCall, ToolResult } from './types';
+import { useDocumentTurnStatusStore } from '../documents/progressStore';
+import type * as DocumentChatTurn from '../documents/chatTurn';
+import logger from '../../utils/logger';
+import { featureUsed } from '../analytics/analytics';
+import {
+  DEFAULT_WEB_SEARCH_SETTINGS,
+  formatWebSearchResults,
+  searchWeb,
+  webSearchNeeds,
+} from '@offgrid/models';
+import { useAppStore } from '../../stores/appStore';
+import { getWebSearchKey } from '../webSearchKey';
+import { toolFeature } from '../analytics/values';
+
+function makeResult(
+  call: ToolCall,
+  start: number,
+  opts: { content: string; error?: string },
+): ToolResult {
+  return {
+    toolCallId: call.id,
+    name: call.name,
+    content: opts.content,
+    error: opts.error,
+    durationMs: Date.now() - start,
+  };
+}
+function requireString(call: ToolCall, param: string): string | null {
+  const val = call.arguments[param];
+  return val && typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+export async function executeToolCall(call: ToolCall): Promise<ToolResult> {
+  const start = Date.now();
+  featureUsed(toolFeature(call.name));
+  try {
+    const content = await dispatchTool(call);
+    return makeResult(call, start, { content });
+  } catch (error: any) {
+    logger.error(`[Tools] Error executing ${call.name}:`, error);
+    return makeResult(call, start, {
+      content: '',
+      error: error.message || 'Tool execution failed',
+    });
+  }
+}
+
+async function dispatchTool(call: ToolCall): Promise<string> {
+  switch (call.name) {
+    case 'generate_video': {
+      const prompt = requireString(call, 'prompt');
+      if (!prompt || !call.context?.conversationId)
+        throw new Error('A video prompt and chat are required.');
+      videoSeam.defer(call.context.conversationId, {
+        prompt,
+
+
+===== FILE: src/services/tools/handlers.ts (lines 305-436: isPrivateUrl, nodeToText, htmlToMarkdown, handleReadUrl) -- NOT exported; reimplement in the new file, do not edit this file =====
+
+/** Block SSRF: reject private/loopback/link-local/cloud-metadata URLs. */
+function isPrivateUrl(url: string): boolean {
+  const m = url.match(/^https?:\/\/([^/:]+)/i);
+  if (!m) return false;
+  const h = m[1].toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '[::1]' ||
+    h === 'metadata.google.internal' ||
+    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|169\.254\.)/.test(h)
+  );
+}
+
+function nodeToText(node: any): string {
+  if (node.nodeType === 3) return node.text ?? '';
+  const tag = (node.tagName ?? '').toLowerCase();
+  const skip = [
+    'script',
+    'style',
+    'nav',
+    'header',
+    'footer',
+    'aside',
+    'noscript',
+    'iframe',
+    'form',
+    'button',
+    'figure',
+    'picture',
+    'img',
+    'video',
+    'audio',
+    'svg',
+    'canvas',
+  ];
+  if (skip.includes(tag)) return '';
+  const children = (node.childNodes ?? []).map(nodeToText).join('');
+  if (['h1', 'h2', 'h3'].includes(tag)) return `\n\n## ${children.trim()}\n`;
+  if (tag === 'h4' || tag === 'h5' || tag === 'h6')
+    return `\n\n### ${children.trim()}\n`;
+  if (tag === 'p') return `\n\n${children.trim()}`;
+  if (tag === 'li') return `\n- ${children.trim()}`;
+  if (tag === 'br') return '\n';
+  if (tag === 'blockquote') return `\n> ${children.trim()}\n`;
+  if (tag === 'code' || tag === 'pre') return `\`${children.trim()}\``;
+  return children;
+}
+
+function htmlToMarkdown(html: string): string {
+  const { parse } = require('node-html-parser'); // NOSONAR
+  const root = parse(html);
+
+  // strip boilerplate
+  [
+    'script',
+    'style',
+    'nav',
+    'header',
+    'footer',
+    'aside',
+    'noscript',
+    'iframe',
+    'form',
+    'button',
+  ].forEach(tag =>
+    root.querySelectorAll(tag).forEach((el: any) => el.remove()),
+  );
+
+  // prefer semantic content containers
+  const content =
+    root.querySelector('article') ??
+    root.querySelector('[role="main"]') ??
+    root.querySelector('main') ??
+    root.querySelector(
+      '.post-content, .article-body, .entry-content, .content',
+    ) ??
+    root.querySelector('body') ??
+    root;
+
+  return nodeToText(content)
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function handleReadUrl(rawUrl: string): Promise<string> {
+  const MAX_CHARS = 4000;
+  // Strip surrounding quotes/angle brackets that models sometimes emit
+  let url = rawUrl.trim();
+  while (url.length > 0 && '"\'<> '.includes(url[0])) url = url.slice(1);
+  while (url.length > 0 && '"\'<> '.includes(url[url.length - 1]))
+    url = url.slice(0, -1);
+  if (!/^https?:\/\//i.test(url))
+    throw new Error('Invalid URL: must start with http:// or https://');
+  if (isPrivateUrl(url))
+    throw new Error('Blocked: cannot fetch private/local network URLs');
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    // On-device fetch + parse (privacy-preserving — no third-party proxy)
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+        Accept: 'text/html, text/plain, */*',
+      },
+    });
+    if (!response.ok)
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    const html = await response.text();
+    const text = htmlToMarkdown(html);
+
+    if (!text) return `The page at ${url} returned no readable content.`;
+
+    return text.length > MAX_CHARS
+      ? `${text.slice(0, MAX_CHARS)}\n\n[Content truncated]`
+      : text;
+  } catch (e: any) {
+    logger.error(`[Tools] read_url FAILED: ${e?.message || e}`);
+    throw e;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * The project's knowledge base and the chat's documents, searched by the shared document engine.
+ * Passages come back as `<source>` blocks numbered after the turn's own [S#], so the answer cites
+ * them like any other passage and the reply links them to their pages.
+ */
+
+
+===== FILE: src/services/generationToolLoop.ts (excerpt L380-395: how an extension executes) =====
+  if (ASSISTANT_TOOL_NAMES.has(tc.name) && !assistantEnabled) {
+    return toolErrorResult(tc, new Error('Assistant is off for this turn.'), Date.now());
+  }
+  const builtInOwnsCall = getToolsAsOpenAISchema(enabledBuiltInToolIds).some(
+    schema => schema.function.name === tc.name,
+  );
+  const exts = getToolExtensions();
+  const ext = builtInOwnsCall
+    ? undefined
+    : exts.find(e => e.canHandle(tc.name));
+  const start = Date.now();
+  try {
+    const raw = ext ? await ext.execute(tc) : await executeToolCall(tc);
+    return normalizeToolResult(tc, raw);
+  } catch (err) {
+    logger.error(
+
+
+===== FILE: src/services/generationToolLoop.ts (excerpt L1096-1104: extension prompt hints, used only without native tool calling) =====
+  // format that neither llama.cpp nor our parsers recognise — breaking BOTH MCP and
+  // built-in tool calls. So skip the hint whenever native tool calling is available.
+  const extHintParts = nativeToolCalling
+    ? []
+    : getToolExtensions()
+        .map(e => ({ id: e.id, text: e.getSystemPromptHint() }))
+        .filter(hint => !!hint.text);
+  const extHints = extHintParts.map(hint => hint.text).join('');
+  for (const hint of extHintParts) hints[hint.id] = (hints[hint.id] ?? '') + hint.text;
+
+
+===== FILE: src/services/generationToolLoop.ts (excerpt L1580-1590: extension OpenAI schemas are collected from ALL extensions -> your extension must itself return [] for tools the user has not enabled) =====
+): Promise<ToolLoopOutcome> {
+  const chatStore = useChatStore.getState();
+  const builtInSchemas = getToolsAsOpenAISchema(ctx.enabledToolIds);
+  const extSchemas = getToolExtensions()
+    .flatMap(e => e.getOpenAISchemas?.() ?? [])
+    .filter(
+      schema =>
+        ctx.assistantEnabled ||
+        !ASSISTANT_TOOL_NAMES.has(schema?.function?.name),
+    );
+
+
+
+===== FILE: src/stores/appStore.ts (excerpt around enabledTools) =====
+  // Ends on silence by default: a turn that waits for a tap is the thing people ask us to fix.
+  // 'tap' is for anyone who pauses mid-thought and wants the recorder to keep waiting.
+  voiceTurnMode: 'silence' as VoiceTurnMode,
+  voiceSilenceAfterSpeechMs: DEFAULT_SILENCE_AFTER_SPEECH_MS,
+  voiceSpeakerDrainMs: DEFAULT_SPEAKER_DRAIN_MS,
+  enabledTools: ['web_search', 'read_url', 'search_knowledge_base'],
+  thinkingEnabled: false,
+  reasoningBudget: REASONING_BUDGET_AUTO,
+  liteRTBackend: 'gpu',
+  liteRTTemperature: 0.7,
+  liteRTTopP: 0.9,
+
+
+===== FILE: __tests__/unit/services/toolHandlers.test.ts (first 70 lines: test style) =====
+/**
+ * Tool Handlers Unit Tests
+ *
+ * Tests for the read_url tool handler (search_knowledge_base: integration/knowledge-base/searchKnowledgeBaseRoundtrip).
+ */
+
+import { executeToolCall } from '../../../src/services/tools/handlers';
+
+// Mock fetch globally
+const mockFetch = jest.fn();
+(globalThis as any).fetch = mockFetch;
+
+
+
+describe('web_search handler', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('returns error for missing query parameter', async () => {
+    const result = await executeToolCall({ id: 'ws_1', name: 'web_search', arguments: {} });
+    expect(result.error).toContain('Missing required parameter: query');
+  });
+
+  it('returns no-results message when search returns empty HTML', async () => {
+    mockFetch.mockResolvedValue({ text: async () => '<html><body>Nothing here</body></html>' });
+    const result = await executeToolCall({ id: 'ws_2', name: 'web_search', arguments: { query: 'xyzzy' } });
+    expect(result.error).toBeUndefined();
+    expect(result.content).toContain('No results found');
+  });
+
+  it('returns formatted results when search finds matches', async () => {
+    const html = [
+      '<div class="result-wrapper">',
+      '<a href="https://example.com/page">Click me</a>',
+      '<a class="title-link" href="https://example.com/page"><span class="title">Example Title</span></a>',
+      '<p class="snippet">This is a snippet about the result</p>',
+      '</div>',
+    ].join('');
+    mockFetch.mockResolvedValue({ text: async () => html });
+    const result = await executeToolCall({ id: 'ws_3', name: 'web_search', arguments: { query: 'example' } });
+    expect(result.error).toBeUndefined();
+    expect(result.content).toBeDefined();
+  });
+});
+
+
+===== FILE: package.json =====
+{
+  "name": "offgrid-mobile",
+  "version": "0.0.128",
+  "private": true,
+  "scripts": {
+    "android": "react-native run-android --mode=debug --appId ai.offgridmobile.dev",
+    "ios": "react-native run-ios",
+    "ios:device": "./scripts/ios-device.sh",
+    "lint": "eslint . && npm run lint:android && npm run lint:ios",
+    "lint:android": "cd android && ./gradlew :app:lintDebug",
+    "lint:ios": "if command -v swiftlint >/dev/null; then swiftlint lint --quiet; else echo 'SwiftLint not installed, skipping iOS lint'; fi",
+    "prepare": "husky && bash scripts/git-hooks-path.sh && (cd pro && git config core.hooksPath .githooks 2>/dev/null || true)",
+    "sonar": "./scripts/run-sonar.sh",
+    "start": "react-native start",
+    "test": "jest --coverage --forceExit --detectOpenHandles && npm run test:android && npm run test:ios",
+    "test:e2e:ios-sync-adapter": "node --test scripts/physical-sync/__tests__/iosKnowledgeSyncDeviceAdapter.test.mjs",
+    "sync:ios-adapter": "node --experimental-strip-types --no-warnings scripts/physical-sync/iosKnowledgeSyncAdapter.mjs",
+    "test:android": "cd android && ./gradlew :app:testDebugUnitTest",
+    "test:ios": "bash scripts/test-ios.sh",
+    "postinstall": "patch-package",
+    "depcruise": "depcruise src --config .dependency-cruiser.js",
+    "knip": "knip",
+    "build:preview": "react-native bundle --config preview/metro.preview.config.js --platform web --dev false --minify true --entry-file preview/index.js --bundle-output preview/dist/index.bundle.js --assets-dest preview/dist && cp preview/index.html preview/dist/ && rm -rf preview/dist/catalogs && cp -R node_modules/@offgrid/i18n/catalogs preview/dist/catalogs && mkdir -p preview/dist/fonts && cp assets/fonts/geist/*.ttf node_modules/react-native-vector-icons/Fonts/Feather.ttf node_modules/react-native-vector-icons/Fonts/MaterialCommunityIcons.ttf node_modules/react-native-vector-icons/Fonts/MaterialIcons.ttf preview/dist/fonts/",
+    "e2e:wda": "node scripts/ios/launch-wda.mjs",
+    "e2e:device": "node --test __tests__/device/*.e2e.mjs",
+    "e2e:coverage": "node scripts/e2e/collect-coverage.mjs",
+    "e2e:build:ios": "E2E_COVERAGE=1 npx react-native run-ios --device",
+    "e2e:build:android": "E2E_COVERAGE=1 npx react-native run-android --mode=debug --appId ai.offgridmobile.dev",
+    "test:device-parser": "node --test scripts/android/__tests__/adbClient.test.mjs scripts/e2e/__tests__/deviceJourney.test.mjs",
+    "e2e:mesh": "node --test __tests__/device/meshPairing.e2e.mjs",
+    "e2e:image-sync": "node scripts/e2e/generated-image-sync.mjs",
+    "e2e:thinking-sync": "node scripts/e2e/attended-thinking-sync.mjs",
+    "e2e:journeys": "node scripts/e2e/run-journeys.mjs",
+    "e2e:engine-smoke": "node scripts/e2e/engine-smoke-journey.mjs",
+    "e2e:mic-permission": "node scripts/e2e/mic-permission-journey.mjs",
+    "e2e:download-a11y": "node scripts/e2e/download-a11y-journey.mjs",
+    "e2e:branch-fixes": "node scripts/e2e/branch-fixes-journey.mjs",
+    "e2e:crash-smoke": "node scripts/e2e/crash-smoke-journey.mjs"
+  },
+  "dependencies": {
+    "@dr.pogodin/react-native-fs": "^2.38.1",
+    "@kesha-antonov/react-native-background-downloader": "^4.5.6",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@offgrid/design": "file:../shared/packages/design",
+    "@offgrid/failures": "file:../shared/packages/failures",
+    "@offgrid/features": "file:../shared/packages/features",
+    "@offgrid/i18n": "file:../shared/packages/i18n",
+    "@offgrid/models": "file:../shared/packages/models",
+    "@offgrid/notes": "file:../shared/packages/notes",
+    "@offgrid/notes-editor": "file:../shared/packages/notes-editor",
+    "@offgrid/rag": "file:../shared/packages/rag",
+    "@offgrid/speech": "file:../shared/packages/speech",
+    "@offgrid/sync": "file:../shared/packages/sync",
+    "@offgrid/ui": "file:../shared/packages/ui",
+    "@offgrid/writing": "file:../shared/packages/writing",
+    "@op-engineering/op-sqlite": "^15.2.5",
+    "@react-native-async-storage/async-storage": "^2.2.0",
+    "@react-native-community/slider": "^5.1.2",
+    "@react-native-documents/picker": "^12.0.1",
+    "@react-native-documents/viewer": "^3.0.1",
+    "@react-native-voice/voice": "^3.2.4",
+    "@react-navigation/bottom-tabs": "^7.10.1",
+    "@react-navigation/native": "^7.1.28",
+    "@react-navigation/native-stack": "^7.11.0",
+    "@ronradtke/react-native-markdown-display": "^8.1.0",
+    "@testing-library/react-native": "^13.3.3",
+    "@types/react-native-vector-icons": "^6.4.18",
+    "buffer": "^6.0.3",
+    "js-sha256": "^0.11.0",
+    "js-sha512": "^0.9.0",
+    "llama.rn": "npm:@ogai/llama.rn@0.13.0-b12722",
+    "node-html-parser": "^7.1.0",
+    "patch-package": "^8.0.1",
+    "posthog-react-native": "^4.81.10",
+    "react": "19.2.0",
+    "react-compiler-runtime": "^1.0.0",
+    "react-native": "0.83.1",
+    "react-native-audio-api": "^0.11.7",
+    "react-native-blob-util": "^0.25.1",
+    "react-native-calendar-events": "^2.2.0",
+    "react-native-device-info": "^15.0.1",
+    "react-native-edge-to-edge": "^1.8.1",
+    "react-native-executorch": "^0.11.1",
+    "react-native-executorch-bare-resource-fetcher": "^0.11.0",
+    "react-native-gesture-handler": "^2.30.0",
+    "react-native-get-random-values": "^1.11.0",
+    "react-native-haptic-feedback": "^2.3.3",
+    "react-native-image-picker": "^8.2.1",
+    "react-native-in-app-review": "^4.4.2",
+    "react-native-inappbrowser-reborn": "^3.7.1",
+    "react-native-keyboard-controller": "^1.21.12",
+    "react-native-keychain": "^10.0.0",
+    "react-native-qrcode-svg": "^6.3.21",
+    "react-native-reanimated": "~4.6.0",
+    "react-native-safe-area-context": "^5.6.2",
+    "react-native-screens": "^4.20.0",
+    "react-native-svg": "^15.15.3",
+    "react-native-tcp-socket": "^6.4.1",
+    "react-native-url-polyfill": "^3.0.0",
+    "react-native-vector-icons": "^10.3.0",
+    "react-native-video": "^6.19.3",
+    "react-native-video-player": "0.16.3",
+    "react-native-view-shot": "6.2.1",
+    "react-native-vision-camera": "^4.7.3",
+    "react-native-webview": "14.0.1",
+    "react-native-worklets": "^0.12.2",
+    "react-native-zeroconf": "^0.14.0",
+    "react-native-zip-archive": "7.1.0",
+    "text-encoding-polyfill": "^0.6.7",
+    "tweetnacl": "^1.0.3",
+    "tweetnacl-util": "^0.15.1",
+    "whisper.rn": "^0.7.4",
+    "zustand": "^5.0.10"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.2",
+    "@babel/preset-env": "^7.25.3",
+    "@babel/runtime": "^7.25.0",
+    "@huggingface/jinja": "^0.5.6",
+    "@jest/globals": "^30.4.1",
+    "@jest/reporters": "^29.7.0",
+    "@jest/test-sequencer": "^29.7.0",
+    "@react-native-community/cli": "20.0.0",
+    "@react-native-community/cli-platform-android": "20.0.0",
+    "@react-native-community/cli-platform-ios": "20.0.0",
+    "@react-native/babel-preset": "0.83.1",
+    "@react-native/eslint-config": "0.83.1",
+    "@react-native/metro-config": "0.83.1",
+    "@react-native/typescript-config": "0.83.1",
+    "@types/jest": "^29.5.13",
+    "@types/node": "^25.3.5",
+    "@types/react": "^19.2.0",
+    "@types/react-test-renderer": "^19.1.0",
+    "babel-plugin-istanbul": "^8.0.0",
+    "babel-plugin-react-compiler": "^1.0.0",
+    "dependency-cruiser": "^18.0.0",
+    "eslint": "^8.19.0",
+    "eslint-plugin-react-compiler": "^19.1.0-rc.2",
+    "eslint-plugin-sonarjs": "^1.0.4",
+    "husky": "^9.1.7",
+    "jest": "^29.6.3",
+    "jest-config": "^29.7.0",
+    "jsdom": "^26.1.0",
+    "knip": "^6.25.0",
+    "memfs": "^4.64.0",
+    "prettier": "2.8.8",
+    "react-dom": "^19.2.0",
+    "react-native-web": "^0.21.2",
+    "react-test-renderer": "19.2.0",
+    "semver": "^6.3.1",
+    "sonar-scanner": "^3.1.0",
+    "typescript": "^5.8.3",
+    "yaml": "2.9.1"
+  },
+  "lint-staged": {
+    "*.{ts,tsx,js,jsx}": "eslint --max-warnings=999"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "op-sqlite": {
+    "fts5": true
+  },
+  "react-native-executorch": {
+    "backends": [
+      "xnnpack"
+    ],
+    "libs": [
+      "phonemis",
+      "opencv"
+    ]
+  },
+  "overrides": {
+    "react": "19.2.0",
+    "linkify-it": "^5.0.2",
+    "@expo/plist": {
+      "xmldom": "npm:@xmldom/xmldom@0.8.15"
+    }
+  }
+}
+
+
+===== FILE: tsconfig.json =====
+{
+  "extends": "@react-native/typescript-config",
+  "compilerOptions": {
+    "types": ["jest", "node"],
+    "paths": {
+      "@offgrid/core/*": ["./src/*"],
+      "@offgrid/pro/*": ["./pro/*"],
+      "react-native-fs": ["./src/shims/react-native-fs.ts"]
+    },
+  },
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": [
+    "**/node_modules", "**/Pods", "pro/**",
+    // Tests that import the private pro/ submodule, which the public repo's CI does
+    // not check out — so tsc cannot resolve their imports there. Keep in lockstep
+    // with jest.config.js testPathIgnorePatterns; both lists exclude the same set.
+    "__tests__/unit/audio/**",
+    "__tests__/integration/audio/**",
+    "__tests__/unit/engine/**",
+    "__tests__/unit/audioProgressCaption.test.ts",
+    "__tests__/unit/mcp/McpToolExtension.test.ts",
+    "__tests__/unit/services/ttsService.test.ts",
+    "__tests__/unit/stores/ttsStore.test.ts",
+    "__tests__/integration/stores/tts.test.ts",
+    "__tests__/rntl/components/ChatInputModeToggle.test.tsx",
+    "__tests__/rntl/components/PlaybackControls.test.tsx",
+    "__tests__/rntl/components/VoiceModelsPanel.test.tsx",
+    "__tests__/rntl/components/KokoroTTSBridge.test.tsx",
+    "__tests__/rntl/components/McpAddServerSheet.test.tsx",
+    "__tests__/rntl/components/McpServersScreen.test.tsx",
+    "__tests__/unit/tools/mcpPresets.test.ts"
+  ]
+}
+
+
+===== FILE: App.tsx (first 40 lines: where a side-effect import could go) =====
+/**
+ * Off Grid - On-Device AI Chat Application
+ * Private AI assistant that runs entirely on your device
+ */
+
+import 'react-native-gesture-handler';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { View, Text, StyleSheet, LogBox } from 'react-native';
+import { Pressable } from './src/components/Touchable';
+import { SystemBars } from 'react-native-edge-to-edge';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { NavigationContainer, type NavigationState } from '@react-navigation/native';
+import { useAppLanguage } from './src/i18n/appLanguage';
+import { openPendingImprove, startScribeEntry } from './src/services/scribeEntry';
+import { startProCheckoutReturn } from './src/services/proCheckout';
+import { AliveProvider } from './src/components/AliveProvider';
+import { AppNavigator } from './src/navigation';
+import { getRegisteredScreens } from './src/navigation/screenRegistry';
+import {
+  appNavigationRef,
+  useProExpiryRedirect,
+} from './src/navigation/useProExpiryRedirect';
+import { useTheme } from './src/theme';
+import { hardwareService, modelManager, authService, knowledgeBase, remoteServerManager, llmService } from './src/services';
+import logger from './src/utils/logger';
+import { useAppStore, useAuthStore, useRemoteServerStore, useWhisperStore } from './src/stores';
+import { useDebugLogsStore } from './src/stores/debugLogsStore';
+import { initDebugLogFile, appendDebugLine, stopDebugLogFile } from './src/utils/debugLogFile';
+import { startStartupMemoryProbe } from './src/services/startupMemoryProbe';
+import { loadProFeatures } from './src/bootstrap/loadProFeatures';
+import { hydrateDownloadStore } from './src/services/downloadHydration';
+import { initModelCatalog } from './src/stores/modelCatalogStore';
+import { initActiveDownloadPersistence } from './src/services/activeDownloadPersistence';
+import { restoreQueuedDownloads } from './src/services/restoreQueuedDownloads';
+import { startBundledModel } from './src/services/bundledModel';
+import { ShareCardHost } from './src/components/ShareCard/ShareCardHost';
+import { startLoadPolicySync } from './src/services/loadPolicySync';
+import { startNetworkReconnectWatcher, stopNetworkReconnectWatcher } from './src/services/networkReconnect';
+import { registerCoreDownloadProviders } from './src/services/modelDownloadService/registerProviders';
+
