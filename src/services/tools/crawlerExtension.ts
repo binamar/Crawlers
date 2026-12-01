@@ -112,6 +112,67 @@ function cleanUrl(rawUrl: unknown, base?: string): string {
   return parsed.toString();
 }
 
+function normalizeHostForSite(host: string): string {
+  return host.toLowerCase().replace(/^www\./, '');
+}
+
+function isSameSiteHost(hostA: string, hostB: string): boolean {
+  return normalizeHostForSite(hostA) === normalizeHostForSite(hostB);
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (
+    parts.length !== 4 ||
+    parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)
+  ) {
+    return false;
+  }
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const clean = host.split('%')[0].toLowerCase();
+
+  if (clean === '::' || clean === '::1') return true;
+  if (/^(?:0{1,4}:){7}0{1,4}$/.test(clean)) return true;
+  if (/^(?:0{1,4}:){7}0{0,3}1$/.test(clean)) return true;
+
+  const dottedMapped = clean.match(
+    /^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/,
+  );
+  if (dottedMapped) {
+    return isPrivateIpv4(dottedMapped[1]);
+  }
+
+  const hexMapped = clean.match(
+    /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/,
+  );
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1], 16);
+    const lo = parseInt(hexMapped[2], 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isPrivateIpv4(ipv4);
+  }
+
+  const firstGroup = clean.match(/^([0-9a-f]{1,4}):/);
+  if (firstGroup) {
+    const first = parseInt(firstGroup[1].padStart(4, '0'), 16);
+    if (first >= 0xfc00 && first <= 0xfdff) return true;
+    if (first >= 0xfe80 && first <= 0xfebf) return true;
+  }
+
+  return false;
+}
+
 /** Block SSRF: reject private, loopback, link-local, and cloud-metadata hosts. */
 function isPrivateUrl(url: string): boolean {
   let hostname = '';
@@ -124,18 +185,22 @@ function isPrivateUrl(url: string): boolean {
   }
 
   const bareHost = hostname.replace(/^\[|\]$/g, '');
-  return (
+  if (!bareHost) return false;
+
+  if (
     bareHost === 'localhost' ||
-    bareHost === '::1' ||
-    bareHost === '0.0.0.0' ||
     bareHost === 'metadata.google.internal' ||
     bareHost.endsWith('.local') ||
-    bareHost.endsWith('.internal') ||
-    /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|169\.254\.)/.test(
-      bareHost,
-    ) ||
-    /^(fc|fd|fe80:)/i.test(bareHost)
-  );
+    bareHost.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  if (bareHost.includes(':')) {
+    return isPrivateIpv6(bareHost);
+  }
+
+  return isPrivateIpv4(bareHost);
 }
 
 function getHeader(response: Response, name: string): string {
@@ -201,7 +266,12 @@ async function readBodyCapped(
     if (typeof TextDecoder !== 'undefined') {
       return new TextDecoder('utf-8', { fatal: false }).decode(merged);
     }
-    return String.fromCharCode(...merged);
+    const CHUNK_SIZE = 8192;
+    let decoded = '';
+    for (let i = 0; i < merged.length; i += CHUNK_SIZE) {
+      decoded += String.fromCharCode(...merged.subarray(i, i + CHUNK_SIZE));
+    }
+    return decoded;
   }
 
   const text = await response.text();
@@ -240,7 +310,7 @@ async function fetchHtmlPage(
     }
 
     const finalHost = new URL(finalUrl).host.toLowerCase();
-    if (finalHost !== expectedHost) {
+    if (!isSameSiteHost(finalHost, expectedHost)) {
       throw new CrawlError(
         `Blocked: redirect left host ${expectedHost}`,
         'validation',
@@ -285,7 +355,27 @@ async function fetchHtmlPage(
   }
 }
 
-async function fetchRobotsDisallow(origin: string): Promise<string[]> {
+interface RobotsRule {
+  allow: boolean;
+  pattern: string;
+  regex: RegExp;
+}
+
+function compileRobotsPattern(rawPattern: string): RegExp | null {
+  const collapsed = rawPattern.trim().replace(/\*+/g, '*');
+  if (!collapsed) return null;
+
+  const hasEndAnchor = collapsed.endsWith('$');
+  const body = hasEndAnchor ? collapsed.slice(0, -1) : collapsed;
+  const escaped = body
+    .split('*')
+    .map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+
+  return new RegExp(`^${escaped}${hasEndAnchor ? '$' : ''}`);
+}
+
+async function fetchRobotsRules(origin: string): Promise<RobotsRule[]> {
   const robotsUrl = `${origin}/robots.txt`;
   if (isPrivateUrl(robotsUrl)) return [];
 
@@ -303,7 +393,7 @@ async function fetchRobotsDisallow(origin: string): Promise<string[]> {
     if (!response.ok) return [];
 
     const text = await readBodyCapped(response, 256 * 1024);
-    const disallow: string[] = [];
+    const rules: RobotsRule[] = [];
     let inWildcardGroup = false;
     let sawDirectiveInGroup = false;
 
@@ -331,13 +421,20 @@ async function fetchRobotsDisallow(origin: string): Promise<string[]> {
         }
       } else if (field === 'disallow' || field === 'allow') {
         sawDirectiveInGroup = true;
-        if (inWildcardGroup && field === 'disallow' && value) {
-          disallow.push(value);
+        if (inWildcardGroup && value) {
+          const regex = compileRobotsPattern(value);
+          if (regex) {
+            rules.push({
+              allow: field === 'allow',
+              pattern: value,
+              regex,
+            });
+          }
         }
       }
     }
 
-    return disallow;
+    return rules;
   } catch {
     return [];
   } finally {
@@ -345,8 +442,8 @@ async function fetchRobotsDisallow(origin: string): Promise<string[]> {
   }
 }
 
-function isDisallowedByRobots(url: string, disallowRules: string[]): boolean {
-  if (disallowRules.length === 0) return false;
+function isDisallowedByRobots(url: string, rules: RobotsRule[]): boolean {
+  if (rules.length === 0) return false;
   let pathWithQuery = '/';
   try {
     const parsed = new URL(url);
@@ -355,11 +452,19 @@ function isDisallowedByRobots(url: string, disallowRules: string[]): boolean {
     return false;
   }
 
-  return disallowRules.some(rule => {
-    if (rule === '/') return true;
-    const prefix = rule.split('*')[0];
-    return prefix.length > 0 && pathWithQuery.startsWith(prefix);
-  });
+  let bestMatch: RobotsRule | null = null;
+  for (const rule of rules) {
+    if (!rule.regex.test(pathWithQuery)) continue;
+    if (
+      !bestMatch ||
+      rule.pattern.length > bestMatch.pattern.length ||
+      (rule.pattern.length === bestMatch.pattern.length && rule.allow)
+    ) {
+      bestMatch = rule;
+    }
+  }
+
+  return bestMatch ? !bestMatch.allow : false;
 }
 
 function nodeToText(node: any): string {
@@ -425,7 +530,7 @@ function extractPageData(
     try {
       const normalized = cleanUrl(rawHref, pageUrl);
       const parsed = new URL(normalized);
-      if (parsed.host.toLowerCase() !== expectedHost) continue;
+      if (!isSameSiteHost(parsed.host, expectedHost)) continue;
       if (isPrivateUrl(normalized)) continue;
       const label = anchor.text.replace(/\s+/g, ' ').trim();
       links.push({ url: normalized, label });
@@ -536,8 +641,8 @@ async function crawlSite(args: Record<string, any>): Promise<string> {
       ? args.keyword.trim().toLowerCase()
       : '';
 
-  const disallowRules = await fetchRobotsDisallow(parsedSeed.origin);
-  if (isDisallowedByRobots(seedUrl, disallowRules)) {
+  const robotsRules = await fetchRobotsRules(parsedSeed.origin);
+  if (isDisallowedByRobots(seedUrl, robotsRules)) {
     throw new CrawlError(
       `Blocked by robots.txt: ${seedUrl}`,
       'validation',
@@ -568,7 +673,7 @@ async function crawlSite(args: Record<string, any>): Promise<string> {
 
     try {
       const { finalUrl, html } = await fetchHtmlPage(nextUrl, seedHost);
-      if (finalUrl !== nextUrl && isDisallowedByRobots(finalUrl, disallowRules)) {
+      if (finalUrl !== nextUrl && isDisallowedByRobots(finalUrl, robotsRules)) {
         if (pages.length === 0 && nextUrl === seedUrl) {
           seedError = new CrawlError(
             `Blocked by robots.txt: ${finalUrl}`,
@@ -584,7 +689,7 @@ async function crawlSite(args: Record<string, any>): Promise<string> {
 
       for (const link of links) {
         if (seen.has(link.url)) continue;
-        if (isDisallowedByRobots(link.url, disallowRules)) continue;
+        if (isDisallowedByRobots(link.url, robotsRules)) continue;
         seen.add(link.url);
 
         const matchesKeyword =
